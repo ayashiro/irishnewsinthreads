@@ -18,8 +18,15 @@ import (
 )
 
 const (
-	baseURL             = "https://generativelanguage.googleapis.com/v1beta/models"
-	maxThreadsPostRunes = 500
+	defaultBaseURL          = "https://generativelanguage.googleapis.com/v1beta/models"
+	defaultPromptsDir       = "prompts"
+	defaultNewsCount        = 5
+	defaultHTTPTimeout      = 150 * time.Second
+	defaultRedirectTimeout  = 5 * time.Second
+	maxResponseBytes        = 10 << 20 // 10 MiB
+	maxThreadsPostRunes     = 500
+	sourcesSeparator        = "---SOURCES---"
+	groundingRedirectPrefix = "vertexaisearch.cloud.google.com/grounding-api-redirect/"
 )
 
 // Source represents a web grounding source returned by Gemini Google Search grounding.
@@ -34,27 +41,83 @@ type NewsResult struct {
 	Sources  []Source `json:"sources,omitempty"`
 }
 
+// Option configures a Client instance.
+type Option func(*Client)
+
+// WithBaseURL overrides the Gemini API base URL (primarily useful for testing).
+func WithBaseURL(rawURL string) Option {
+	return func(c *Client) {
+		if trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/"); trimmed != "" {
+			c.baseURL = trimmed
+		}
+	}
+}
+
+// WithHTTPClient overrides the HTTP client used for Gemini API requests.
+func WithHTTPClient(hc *http.Client) Option {
+	return func(c *Client) {
+		if hc != nil {
+			c.httpClient = hc
+		}
+	}
+}
+
+// WithRedirectClient overrides the HTTP client used to resolve grounding redirect URLs.
+func WithRedirectClient(hc *http.Client) Option {
+	return func(c *Client) {
+		if hc != nil {
+			c.redirectClient = hc
+		}
+	}
+}
+
+// WithClock overrides the clock function used to render the prompt date.
+func WithClock(now func() time.Time) Option {
+	return func(c *Client) {
+		if now != nil {
+			c.now = now
+		}
+	}
+}
+
 // Client calls the Gemini REST API with Google Search grounding enabled.
 type Client struct {
-	apiKey     string
-	model      string
-	promptsDir string
-	httpClient *http.Client
+	apiKey         string
+	model          string
+	promptsDir     string
+	baseURL        string
+	httpClient     *http.Client
+	redirectClient *http.Client
+	now            func() time.Time
 }
 
 // NewClient creates a new Gemini REST API client.
-func NewClient(apiKey, model, promptsDir string) *Client {
+func NewClient(apiKey, model, promptsDir string, opts ...Option) *Client {
 	if strings.TrimSpace(promptsDir) == "" {
-		promptsDir = "prompts"
+		promptsDir = defaultPromptsDir
 	}
-	return &Client{
+	c := &Client{
 		apiKey:     apiKey,
 		model:      model,
 		promptsDir: promptsDir,
+		baseURL:    defaultBaseURL,
 		httpClient: &http.Client{
-			Timeout: 150 * time.Second,
+			Timeout: defaultHTTPTimeout,
 		},
+		redirectClient: &http.Client{
+			Timeout: defaultRedirectTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		now: time.Now,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
 }
 
 type generateRequest struct {
@@ -76,6 +139,13 @@ type tool struct {
 	GoogleSearch *googleSearchTool `json:"google_search,omitempty"`
 }
 
+type groundingChunk struct {
+	Web *struct {
+		URI   string `json:"uri"`
+		Title string `json:"title"`
+	} `json:"web"`
+}
+
 type generateResponse struct {
 	Candidates []struct {
 		Content struct {
@@ -84,12 +154,7 @@ type generateResponse struct {
 			} `json:"parts"`
 		} `json:"content"`
 		GroundingMetadata struct {
-			GroundingChunks []struct {
-				Web *struct {
-					URI   string `json:"uri"`
-					Title string `json:"title"`
-				} `json:"web"`
-			} `json:"groundingChunks"`
+			GroundingChunks []groundingChunk `json:"groundingChunks"`
 		} `json:"groundingMetadata"`
 	} `json:"candidates"`
 	Error *struct {
@@ -111,7 +176,7 @@ func (c *Client) FetchIrelandNewsHeadlines(ctx context.Context, language string,
 		return nil, errors.New("GEMINI_API_KEY is not set")
 	}
 	if count <= 0 {
-		count = 3
+		count = defaultNewsCount
 	}
 
 	prompt, err := c.renderPrompt(language, count)
@@ -119,11 +184,34 @@ func (c *Client) FetchIrelandNewsHeadlines(ctx context.Context, language string,
 		return nil, err
 	}
 
+	parsed, err := c.callGenerateContent(ctx, prompt)
+	if err != nil {
+		return nil, err
+	}
+
+	rawText, err := extractResponseText(parsed)
+	if err != nil {
+		return nil, err
+	}
+
+	postBody, promptURLs := splitBodyAndSources(rawText)
+	if postBody == "" {
+		return nil, errors.New("gemini returned empty post body")
+	}
+
+	chunks := parsed.Candidates[0].GroundingMetadata.GroundingChunks
+	sources := c.collectSources(ctx, chunks, promptURLs)
+
+	return &NewsResult{
+		PostText: truncateRunes(postBody, maxThreadsPostRunes),
+		Sources:  sources,
+	}, nil
+}
+
+func (c *Client) callGenerateContent(ctx context.Context, prompt string) (*generateResponse, error) {
 	reqPayload := generateRequest{
 		Contents: []content{
-			{
-				Parts: []part{{Text: prompt}},
-			},
+			{Parts: []part{{Text: prompt}}},
 		},
 		Tools: []tool{
 			{GoogleSearch: &googleSearchTool{}},
@@ -135,7 +223,7 @@ func (c *Client) FetchIrelandNewsHeadlines(ctx context.Context, language string,
 		return nil, fmt.Errorf("marshal gemini request: %w", err)
 	}
 
-	endpoint := fmt.Sprintf("%s/%s:generateContent", baseURL, c.model)
+	endpoint := fmt.Sprintf("%s/%s:generateContent", c.baseURL, url.PathEscape(c.model))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create gemini request: %w", err)
@@ -149,7 +237,7 @@ func (c *Client) FetchIrelandNewsHeadlines(ctx context.Context, language string,
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read gemini response: %w", err)
 	}
@@ -161,45 +249,51 @@ func (c *Client) FetchIrelandNewsHeadlines(ctx context.Context, language string,
 	if parsed.Error != nil {
 		return nil, fmt.Errorf("gemini api error (%d %s): %s", parsed.Error.Code, parsed.Error.Status, parsed.Error.Message)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return nil, fmt.Errorf("gemini api returned status %d: %s", resp.StatusCode, string(respBody))
 	}
-	if len(parsed.Candidates) == 0 {
-		return nil, errors.New("gemini returned no candidates")
-	}
+	return &parsed, nil
+}
 
+func extractResponseText(parsed *generateResponse) (string, error) {
+	if len(parsed.Candidates) == 0 {
+		return "", errors.New("gemini returned no candidates")
+	}
 	var sb strings.Builder
 	for _, p := range parsed.Candidates[0].Content.Parts {
 		sb.WriteString(p.Text)
 	}
 	rawText := strings.TrimSpace(sb.String())
 	if rawText == "" {
-		return nil, errors.New("gemini returned empty text")
+		return "", errors.New("gemini returned empty text")
 	}
+	return rawText, nil
+}
 
-	postBody, promptURLs := splitBodyAndSources(rawText)
-	if postBody == "" {
-		return nil, errors.New("gemini returned empty post body")
-	}
-	text := truncateRunes(postBody, maxThreadsPostRunes)
-
+func (c *Client) collectSources(ctx context.Context, chunks []groundingChunk, promptURLs []string) []Source {
 	var sources []Source
 	seen := make(map[string]struct{})
-	// 1. Prefer verified Google Search grounding chunks first.
-	for _, chunk := range parsed.Candidates[0].GroundingMetadata.GroundingChunks {
-		if chunk.Web == nil || chunk.Web.URI == "" {
-			continue
-		}
-		resolvedURI := c.resolveRedirectURL(ctx, chunk.Web.URI)
+
+	addSource := func(title, rawURI string) {
+		resolvedURI := c.resolveRedirectURL(ctx, rawURI)
 		if _, ok := seen[resolvedURI]; ok {
-			continue
+			return
 		}
 		seen[resolvedURI] = struct{}{}
 		sources = append(sources, Source{
-			Title: chunk.Web.Title,
+			Title: title,
 			URI:   resolvedURI,
 		})
 	}
+
+	// 1. Prefer verified Google Search grounding chunks first.
+	for _, chunk := range chunks {
+		if chunk.Web == nil || chunk.Web.URI == "" {
+			continue
+		}
+		addSource(chunk.Web.Title, chunk.Web.URI)
+	}
+
 	// 2. Supplement / fallback with URLs explicitly returned after ---SOURCES---.
 	for _, rawURI := range promptURLs {
 		resolvedURI := c.resolveRedirectURL(ctx, rawURI)
@@ -207,84 +301,89 @@ func (c *Client) FetchIrelandNewsHeadlines(ctx context.Context, language string,
 			continue
 		}
 		seen[resolvedURI] = struct{}{}
-		host := ""
-		if u, err := url.Parse(resolvedURI); err == nil {
-			host = strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
-		}
 		sources = append(sources, Source{
-			Title: host,
+			Title: extractHostname(resolvedURI),
 			URI:   resolvedURI,
 		})
 	}
 
-	return &NewsResult{
-		PostText: text,
-		Sources:  sources,
-	}, nil
+	return sources
+}
+
+func extractHostname(rawURI string) string {
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
 }
 
 // splitBodyAndSources separates the Threads post body from URLs listed after "---SOURCES---".
 func splitBodyAndSources(raw string) (string, []string) {
-	const sep = "---SOURCES---"
-	idx := strings.Index(raw, sep)
+	idx := strings.Index(raw, sourcesSeparator)
 	if idx < 0 {
 		return strings.TrimSpace(raw), nil
 	}
 
 	body := strings.TrimSpace(raw[:idx])
-	tail := raw[idx+len(sep):]
+	tail := raw[idx+len(sourcesSeparator):]
 
 	var urls []string
 	for _, line := range strings.Split(tail, "\n") {
-		line = strings.TrimSpace(line)
-		line = strings.TrimLeft(line, "-・*• ")
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		// Extract the first https:// or http:// token on the line.
-		start := strings.Index(line, "https://")
-		if start < 0 {
-			start = strings.Index(line, "http://")
-		}
-		if start < 0 {
-			continue
-		}
-		candidate := line[start:]
-		if fields := strings.Fields(candidate); len(fields) > 0 {
-			candidate = strings.TrimRight(fields[0], ".,)>]\"'")
-		}
-		if u, err := url.Parse(candidate); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" {
+		if candidate, ok := extractURLFromLine(line); ok {
 			urls = append(urls, candidate)
 		}
 	}
 	return body, urls
 }
 
+func extractURLFromLine(line string) (string, bool) {
+	line = strings.TrimSpace(line)
+	line = strings.TrimLeft(line, "-・*• ")
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", false
+	}
+
+	start := strings.Index(line, "https://")
+	if start < 0 {
+		start = strings.Index(line, "http://")
+	}
+	if start < 0 {
+		return "", false
+	}
+
+	candidate := line[start:]
+	if fields := strings.Fields(candidate); len(fields) > 0 {
+		candidate = strings.TrimRight(fields[0], ".,)>]\"'")
+	}
+	u, err := url.Parse(candidate)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return "", false
+	}
+	return candidate, true
+}
+
 // resolveRedirectURL resolves Gemini grounding redirect URLs to the actual article URL.
 func (c *Client) resolveRedirectURL(ctx context.Context, rawURL string) string {
-	if !strings.Contains(rawURL, "vertexaisearch.cloud.google.com/grounding-api-redirect/") {
+	if !strings.Contains(rawURL, groundingRedirectPrefix) {
 		return rawURL
 	}
-	resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	resolveCtx, cancel := context.WithTimeout(ctx, defaultRedirectTimeout)
 	defer cancel()
-
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 
 	req, err := http.NewRequestWithContext(resolveCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return rawURL
 	}
-	resp, err := client.Do(req)
+	resp, err := c.redirectClient.Do(req)
 	if err != nil {
 		return rawURL
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
 		return loc
@@ -313,7 +412,7 @@ func (c *Client) renderPrompt(language string, count int) (string, error) {
 
 	var buf bytes.Buffer
 	data := promptData{
-		Date:  time.Now().UTC().Format("2006-01-02"),
+		Date:  c.now().UTC().Format("2006-01-02"),
 		Count: count,
 	}
 	if err := tmpl.Execute(&buf, data); err != nil {
@@ -324,12 +423,15 @@ func (c *Client) renderPrompt(language string, count int) (string, error) {
 }
 
 func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
 	if utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
 	runes := []rune(s)
-	if maxRunes <= 1 {
-		return string(runes[:maxRunes])
+	if maxRunes == 1 {
+		return string(runes[:1])
 	}
 	return string(runes[:maxRunes-1]) + "…"
 }

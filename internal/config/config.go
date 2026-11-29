@@ -1,14 +1,24 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"strconv"
 	"strings"
 )
 
+const (
+	DefaultGeminiModel     = "gemini-4-hydrogen"
+	DefaultPromptsDir      = "prompts"
+	DefaultThreadsTopicTag = "アイルランド生活"
+	DefaultPostLanguage    = "ja"
+	DefaultNewsCount       = 5
+	MinNewsCount           = 1
+	MaxNewsCount           = 10
+)
+
 // Config holds application configuration loaded from environment variables.
 type Config struct {
-	Port               string
 	GeminiAPIKey       string
 	GeminiModel        string
 	PromptsDir         string
@@ -17,37 +27,46 @@ type Config struct {
 	ThreadsTopicTag    string
 	PostLanguage       string
 	NewsCount          int
-	APISecret          string
 	DryRun             bool
 }
 
 // Load reads configuration from environment variables with sensible defaults.
 func Load() Config {
-	newsCount := 5
-	if v := strings.TrimSpace(os.Getenv("NEWS_COUNT")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 10 {
-			newsCount = n
-		}
-	}
-
-	dryRun := false
-	if v := strings.TrimSpace(os.Getenv("DRY_RUN")); v != "" {
-		dryRun = strings.EqualFold(v, "true") || v == "1"
-	}
-
 	return Config{
-		Port:               getEnvOrDefault("PORT", "8080"),
 		GeminiAPIKey:       strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		GeminiModel:        getEnvOrDefault("GEMINI_MODEL", "gemini-4-hydrogen"),
-		PromptsDir:         getEnvOrDefault("PROMPTS_DIR", "prompts"),
+		GeminiModel:        getEnvOrDefault("GEMINI_MODEL", DefaultGeminiModel),
+		PromptsDir:         getEnvOrDefault("PROMPTS_DIR", DefaultPromptsDir),
 		ThreadsUserID:      strings.TrimSpace(os.Getenv("THREADS_USER_ID")),
 		ThreadsAccessToken: strings.TrimSpace(os.Getenv("THREADS_ACCESS_TOKEN")),
-		ThreadsTopicTag:    getEnvOrDefault("THREADS_TOPIC_TAG", "アイルランド生活"),
-		PostLanguage:       getEnvOrDefault("POST_LANGUAGE", "ja"),
-		NewsCount:          newsCount,
-		APISecret:          strings.TrimSpace(os.Getenv("API_SECRET")),
-		DryRun:             dryRun,
+		ThreadsTopicTag:    getEnvOrDefault("THREADS_TOPIC_TAG", DefaultThreadsTopicTag),
+		PostLanguage:       normalizeLanguage(getEnvOrDefault("POST_LANGUAGE", DefaultPostLanguage)),
+		NewsCount:          parseIntInRangeEnv("NEWS_COUNT", DefaultNewsCount, MinNewsCount, MaxNewsCount),
+		DryRun:             parseBoolEnv("DRY_RUN", false),
 	}
+}
+
+// Validate checks that all required credentials are present for the selected mode.
+func (c Config) Validate() error {
+	var errs []error
+	if c.GeminiAPIKey == "" {
+		errs = append(errs, errors.New("GEMINI_API_KEY is not set"))
+	}
+	if !c.DryRun {
+		if c.ThreadsUserID == "" {
+			errs = append(errs, errors.New("THREADS_USER_ID is not set"))
+		}
+		if c.ThreadsAccessToken == "" {
+			errs = append(errs, errors.New("THREADS_ACCESS_TOKEN is not set"))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func normalizeLanguage(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "en") {
+		return "en"
+	}
+	return "ja"
 }
 
 func getEnvOrDefault(key, fallback string) string {
@@ -55,4 +74,24 @@ func getEnvOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseIntInRangeEnv(key string, fallback, minVal, maxVal int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < minVal || n > maxVal {
+		return fallback
+	}
+	return n
+}
+
+func parseBoolEnv(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	return strings.EqualFold(v, "true") || v == "1"
 }

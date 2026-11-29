@@ -1,6 +1,6 @@
-# Threads Ireland News Bot (Go + Gemini + Cloud Run)
+# Threads Ireland News Bot (Go + Gemini + Cloud Run Job)
 
-A Go-based Google Cloud Run backend that fetches daily-life news from Ireland using the Gemini API (with Google Search grounding) and publishes concise posts to Threads via the official Meta Threads Graph API.
+A Go-based Google Cloud Run Job that fetches daily-life news from Ireland using the Gemini API (with Google Search grounding) and publishes concise posts (plus source-link replies) to Threads via the official Meta Threads Graph API.
 
 Built with **zero external dependencies** (Go standard library only), making it fast and reliable to build and deploy directly to Cloud Run.
 
@@ -8,14 +8,16 @@ Built with **zero external dependencies** (Go standard library only), making it 
 
 ```text
 .
-├── cmd/server/main.go          # HTTP server for Cloud Run
+├── cmd/job/main.go             # Cloud Run Job entrypoint
 ├── internal/
-│   ├── config/config.go        # Environment variable configuration
-│   ├── gemini/client.go        # Gemini REST API + Google Search grounding
-│   └── threads/client.go       # Meta Threads Graph API (2-step publish & token refresh)
+│   ├── config/                 # Environment variable configuration & validation
+│   ├── gemini/                 # Gemini REST API + Google Search grounding
+│   ├── job/                    # End-to-end job orchestration & retry logic
+│   └── threads/                # Meta Threads Graph API & source-reply formatting
 ├── prompts/
 │   ├── ireland_news_ja.txt     # Japanese prompt template (daily life focus)
 │   └── ireland_news_en.txt     # English prompt template (daily life focus)
+├── cloudbuild.yaml             # Cloud Build CI/CD pipeline for Cloud Run Job
 ├── Dockerfile                  # Multi-stage build (golang:1.23-alpine -> distroless)
 ├── go.mod
 ├── .env.example
@@ -29,19 +31,7 @@ Gemini prompts are stored outside the Go source code under `prompts/`. At runtim
 - **Japanese**: `prompts/ireland_news_ja.txt` — tailored for Japanese residents, working holiday makers, language students, and expats in Ireland (weather/Met Éireann alerts, cost of living, housing, visa/IRP, public transport, and local events).
 - **English**: `prompts/ireland_news_en.txt`
 
-You can adjust tone, topics, or hashtags simply by editing these `.txt` files without touching the Go code.
-
-## API Endpoints
-
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/health` | Health check |
-| `POST` | `/preview` | Generate a post via Gemini without publishing to Threads |
-| `POST` | `/publish` | Generate via Gemini and publish to Threads (supports `{"dry_run": true}`) |
-| `GET` | `/threads/me` | Verify the configured Threads token and return `id` & `username` |
-| `POST` | `/threads/refresh-token` | Refresh a long-lived Threads access token (60-day validity) |
-
-> If `API_SECRET` is set, all endpoints except `/health` require `X-API-Secret: <API_SECRET>` or `Authorization: Bearer <API_SECRET>`.
+You can adjust tone, topics, or formatting simply by editing these `.txt` files without touching the Go code.
 
 ---
 
@@ -87,37 +77,40 @@ curl -G "https://graph.threads.net/refresh_access_token" \
 
 ### How Publishing Works
 `internal/threads/client.go` implements Meta's two-step container workflow:
-1. `POST https://graph.threads.net/v1.0/{user_id}/threads` (`media_type=TEXT`, `text=...`) → returns `creation_id`.
+1. `POST https://graph.threads.net/v1.0/{user_id}/threads` (`media_type=TEXT`, `text=...`, optional `topic_tag` / `reply_to_id`) → returns `creation_id`.
 2. Wait briefly (3 seconds), then `POST https://graph.threads.net/v1.0/{user_id}/threads_publish` (`creation_id=...`) → publishes the post.
 
 ---
 
 ## Deploying to Google Cloud Run Job
 
-From WSL, navigate to the project directory and deploy as a **Cloud Run Job**:
+Deploy as a **Cloud Run Job**:
 
 ```bash
-cd "/home/kenta/threads news"
-
 gcloud run jobs deploy threads-ireland-news \
   --source . \
   --region asia-northeast1 \
   --task-timeout 5m \
   --max-retries 1 \
-  --set-env-vars "GEMINI_API_KEY=YOUR_GEMINI_KEY,GEMINI_MODEL=gemini-4-hydrogen,THREADS_USER_ID=YOUR_USER_ID,THREADS_ACCESS_TOKEN=YOUR_TOKEN,POST_LANGUAGE=ja,NEWS_COUNT=3"
+  --set-env-vars "GEMINI_API_KEY=YOUR_GEMINI_KEY,GEMINI_MODEL=gemini-4-hydrogen,THREADS_USER_ID=YOUR_USER_ID,THREADS_ACCESS_TOKEN=YOUR_TOKEN,THREADS_TOPIC_TAG=アイルランド生活,POST_LANGUAGE=ja,NEWS_COUNT=5"
 ```
 
 > For production, store secrets in **Google Cloud Secret Manager** and inject them with `--set-secrets`.
 
-### Manual Execution & Dry Run
+### Manual Execution, Dry Run & Tests
 Run the job on demand:
 ```bash
 gcloud run jobs execute threads-ireland-news --region asia-northeast1
 ```
 
-Or run locally in dry-run mode (prints the main post and URL reply without publishing to Threads):
+Run locally in dry-run mode (prints the main post and URL reply without publishing to Threads):
 ```bash
 DRY_RUN=true go run ./cmd/job
+```
+
+Run unit tests:
+```bash
+go test -v ./...
 ```
 
 ### Scheduled Posting (3x Daily — Ireland Time)

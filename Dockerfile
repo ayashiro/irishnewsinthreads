@@ -13,9 +13,6 @@ FROM gcr.io/distroless/static-debian12:nonroot
 
 WORKDIR /
 COPY --from=builder /job /job
-COPY prompts/ /prompts/
-
-ENV PROMPTS_DIR=/prompts
 
 USER nonroot:nonroot
 ENTRYPOINT ["/job"]

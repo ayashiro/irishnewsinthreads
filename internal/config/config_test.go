@@ -3,36 +3,33 @@ package config
 import (
 	"strings"
 	"testing"
+	_ "time/tzdata"
 )
 
 func TestLoadDefaults(t *testing.T) {
 	for _, key := range []string{
-		"GEMINI_API_KEY",
-		"GEMINI_MODEL",
-		"PROMPTS_DIR",
+		"GCP_PROJECT_ID",
+		"FIRESTORE_DATABASE_ID",
+		"TIMEZONE",
+		"EDITION_ID",
+		"NEWS_COUNT",
 		"THREADS_USER_ID",
 		"THREADS_ACCESS_TOKEN",
 		"THREADS_TOPIC_TAG",
-		"POST_LANGUAGE",
-		"NEWS_COUNT",
 		"DRY_RUN",
 	} {
 		t.Setenv(key, "")
 	}
 
 	cfg := Load()
-
-	if cfg.GeminiModel != DefaultGeminiModel {
-		t.Errorf("GeminiModel = %q, want %q", cfg.GeminiModel, DefaultGeminiModel)
+	if cfg.FirestoreDatabaseID != DefaultFirestoreDatabaseID {
+		t.Errorf("FirestoreDatabaseID = %q, want %q", cfg.FirestoreDatabaseID, DefaultFirestoreDatabaseID)
 	}
-	if cfg.PromptsDir != DefaultPromptsDir {
-		t.Errorf("PromptsDir = %q, want %q", cfg.PromptsDir, DefaultPromptsDir)
+	if cfg.Timezone != DefaultTimezone {
+		t.Errorf("Timezone = %q, want %q", cfg.Timezone, DefaultTimezone)
 	}
 	if cfg.ThreadsTopicTag != DefaultThreadsTopicTag {
 		t.Errorf("ThreadsTopicTag = %q, want %q", cfg.ThreadsTopicTag, DefaultThreadsTopicTag)
-	}
-	if cfg.PostLanguage != DefaultPostLanguage {
-		t.Errorf("PostLanguage = %q, want %q", cfg.PostLanguage, DefaultPostLanguage)
 	}
 	if cfg.NewsCount != DefaultNewsCount {
 		t.Errorf("NewsCount = %d, want %d", cfg.NewsCount, DefaultNewsCount)
@@ -42,113 +39,79 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
-func TestLoadCustomValues(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "  key-123  ")
-	t.Setenv("GEMINI_MODEL", "gemini-custom")
-	t.Setenv("PROMPTS_DIR", "/custom/prompts")
-	t.Setenv("THREADS_USER_ID", "user-42")
-	t.Setenv("THREADS_ACCESS_TOKEN", "tok-99")
-	t.Setenv("THREADS_TOPIC_TAG", "Ireland")
-	t.Setenv("POST_LANGUAGE", "EN")
-	t.Setenv("NEWS_COUNT", "7")
-	t.Setenv("DRY_RUN", "1")
+func TestLoadCustomValuesAndBounds(t *testing.T) {
+	t.Setenv("GCP_PROJECT_ID", " renbaitter ")
+	t.Setenv("FIRESTORE_DATABASE_ID", "custom-db")
+	t.Setenv("TIMEZONE", "UTC")
+	t.Setenv("EDITION_ID", "2026-12-24-am")
+	t.Setenv("NEWS_COUNT", "8")
+	t.Setenv("THREADS_USER_ID", "12345")
+	t.Setenv("THREADS_ACCESS_TOKEN", "secret-token")
+	t.Setenv("THREADS_TOPIC_TAG", "アイルランドニュース")
+	t.Setenv("DRY_RUN", "true")
 
 	cfg := Load()
+	if cfg.GCPProjectID != "renbaitter" || cfg.FirestoreDatabaseID != "custom-db" || cfg.Timezone != "UTC" {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+	if cfg.EditionID != "2026-12-24-am" || cfg.NewsCount != 8 || !cfg.DryRun {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
 
-	if cfg.GeminiAPIKey != "key-123" {
-		t.Errorf("GeminiAPIKey = %q, want %q", cfg.GeminiAPIKey, "key-123")
+	// Out-of-range NEWS_COUNT (>8, <1, non-integer) falls back to default 5.
+	for _, bad := range []string{"0", "9", "10", "abc"} {
+		t.Setenv("NEWS_COUNT", bad)
+		if got := Load().NewsCount; got != DefaultNewsCount {
+			t.Errorf("NEWS_COUNT=%q -> %d, want %d", bad, got, DefaultNewsCount)
+		}
 	}
-	if cfg.GeminiModel != "gemini-custom" {
-		t.Errorf("GeminiModel = %q, want %q", cfg.GeminiModel, "gemini-custom")
-	}
-	if cfg.PromptsDir != "/custom/prompts" {
-		t.Errorf("PromptsDir = %q, want %q", cfg.PromptsDir, "/custom/prompts")
-	}
-	if cfg.ThreadsUserID != "user-42" {
-		t.Errorf("ThreadsUserID = %q, want %q", cfg.ThreadsUserID, "user-42")
-	}
-	if cfg.ThreadsAccessToken != "tok-99" {
-		t.Errorf("ThreadsAccessToken = %q, want %q", cfg.ThreadsAccessToken, "tok-99")
-	}
-	if cfg.ThreadsTopicTag != "Ireland" {
-		t.Errorf("ThreadsTopicTag = %q, want %q", cfg.ThreadsTopicTag, "Ireland")
-	}
-	if cfg.PostLanguage != "en" {
-		t.Errorf("PostLanguage = %q, want %q", cfg.PostLanguage, "en")
-	}
-	if cfg.NewsCount != 7 {
-		t.Errorf("NewsCount = %d, want 7", cfg.NewsCount)
-	}
-	if !cfg.DryRun {
-		t.Error("DryRun = false, want true")
-	}
-}
 
-func TestLoadInvalidNewsCountFallsBackToDefault(t *testing.T) {
-	cases := []string{"0", "-1", "11", "abc"}
-	for _, val := range cases {
-		t.Run(val, func(t *testing.T) {
-			t.Setenv("NEWS_COUNT", val)
-			cfg := Load()
-			if cfg.NewsCount != DefaultNewsCount {
-				t.Errorf("NEWS_COUNT=%q gave %d, want %d", val, cfg.NewsCount, DefaultNewsCount)
-			}
-		})
+	t.Setenv("DRY_RUN", "1")
+	if !Load().DryRun {
+		t.Error("DRY_RUN=1 should be true")
 	}
 }
 
 func TestValidate(t *testing.T) {
-	tests := []struct {
-		name      string
-		cfg       Config
-		wantErr   bool
-		wantParts []string
-	}{
-		{
-			name: "valid publish config",
-			cfg: Config{
-				GeminiAPIKey:       "gkey",
-				ThreadsUserID:      "uid",
-				ThreadsAccessToken: "tok",
-				DryRun:             false,
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid dry run without threads credentials",
-			cfg: Config{
-				GeminiAPIKey: "gkey",
-				DryRun:       true,
-			},
-			wantErr: false,
-		},
-		{
-			name: "missing gemini key in dry run",
-			cfg: Config{
-				DryRun: true,
-			},
-			wantErr:   true,
-			wantParts: []string{"GEMINI_API_KEY"},
-		},
-		{
-			name:      "missing all credentials in publish mode",
-			cfg:       Config{DryRun: false},
-			wantErr:   true,
-			wantParts: []string{"GEMINI_API_KEY", "THREADS_USER_ID", "THREADS_ACCESS_TOKEN"},
-		},
-	}
+	t.Run("valid non-dry-run", func(t *testing.T) {
+		cfg := Config{
+			GCPProjectID:        "renbaitter",
+			FirestoreDatabaseID: DefaultFirestoreDatabaseID,
+			Timezone:            DefaultTimezone,
+			ThreadsUserID:       "123",
+			ThreadsAccessToken:  "tok",
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.cfg.Validate()
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("Validate() err = %v, wantErr %v", err, tc.wantErr)
+	t.Run("valid dry-run without threads credentials", func(t *testing.T) {
+		cfg := Config{
+			GCPProjectID:        "renbaitter",
+			FirestoreDatabaseID: DefaultFirestoreDatabaseID,
+			Timezone:            DefaultTimezone,
+			DryRun:              true,
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("missing required fields and invalid timezone", func(t *testing.T) {
+		cfg := Config{
+			Timezone: "Invalid/Zone",
+			DryRun:   false,
+		}
+		err := cfg.Validate()
+		if err == nil {
+			t.Fatal("expected validation error")
+		}
+		msg := err.Error()
+		for _, want := range []string{"GCP_PROJECT_ID", "TIMEZONE", "THREADS_USER_ID", "THREADS_ACCESS_TOKEN"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("error %q does not mention %q", msg, want)
 			}
-			for _, part := range tc.wantParts {
-				if !strings.Contains(err.Error(), part) {
-					t.Errorf("Validate() error %q does not mention %q", err.Error(), part)
-				}
-			}
-		})
-	}
+		}
+	})
 }

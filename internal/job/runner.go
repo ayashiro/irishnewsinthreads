@@ -6,38 +6,67 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"strings"
 	"time"
 
 	"threads-news/internal/config"
-	"threads-news/internal/gemini"
+	"threads-news/internal/firestore"
+	"threads-news/internal/post"
 	"threads-news/internal/threads"
 )
 
 const (
-	defaultReplyAttempts = 3
-	defaultReplyDelay    = 6 * time.Second
+	recentPostsLimit          = 50
+	defaultMaxAttempts        = 3
+	defaultInitialStatusDelay = 3 * time.Second
+	defaultStatusPollInterval = 5 * time.Second
+	defaultStatusPollTimeout  = 30 * time.Second
+	defaultBetweenPostsDelay  = 5 * time.Second
+	defaultRetryDelay         = 2 * time.Second
+
+	LinkModeAttached = "attached"
+	LinkModeInText   = "in_text"
+	LinkModeNone     = "none"
 )
 
-// NewsFetcher retrieves formatted Ireland news headlines and their sources.
-type NewsFetcher interface {
-	FetchIrelandNewsHeadlines(ctx context.Context, language string, count int) (*gemini.NewsResult, error)
+// EditionReader reads a news edition from Firestore.
+type EditionReader interface {
+	GetEdition(ctx context.Context, editionID string) (*firestore.Edition, error)
 }
 
-// Publisher posts text updates and replies to Threads.
-type Publisher interface {
-	PublishTextPost(ctx context.Context, text, topicTag string) (*threads.PublishResult, error)
-	PublishReplyPost(ctx context.Context, replyToID, text string) (*threads.PublishResult, error)
+// ThreadsClient interacts with the Meta Threads Graph API.
+type ThreadsClient interface {
+	GetRecentPosts(ctx context.Context, limit int) ([]threads.Post, error)
+	CreateContainer(ctx context.Context, req threads.CreateContainerRequest) (string, error)
+	GetContainerStatus(ctx context.Context, containerID string) (*threads.ContainerStatus, error)
+	PublishContainer(ctx context.Context, creationID string) (string, error)
 }
 
-// Output represents the structured summary produced by a job execution.
+// PostResult describes a single prepared or published post.
+type PostResult struct {
+	ItemID      string `json:"item_id"`
+	Headline    string `json:"headline"`
+	Text        string `json:"text"`
+	CharCount   int    `json:"char_count"`
+	Link        string `json:"link,omitempty"`
+	LinkMode    string `json:"link_mode"`
+	ContainerID string `json:"container_id,omitempty"`
+	PostID      string `json:"post_id,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+// Output captures the structured result of a job execution.
 type Output struct {
-	DryRun     bool                    `json:"dry_run"`
-	TopicTag   string                  `json:"topic_tag,omitempty"`
-	PostText   string                  `json:"post_text"`
-	ReplyTexts []string                `json:"reply_texts,omitempty"`
-	Sources    []gemini.Source         `json:"sources,omitempty"`
-	Threads    *threads.PublishResult  `json:"threads,omitempty"`
-	Replies    []threads.PublishResult `json:"replies,omitempty"`
+	EditionID     string       `json:"edition_id"`
+	DryRun        bool         `json:"dry_run"`
+	TopicTag      string       `json:"topic_tag"`
+	ItemsRead     int          `json:"items_read"`
+	Expired       int          `json:"expired"`
+	AlreadyPosted int          `json:"already_posted"`
+	Published     int          `json:"published"`
+	Failed        int          `json:"failed"`
+	Posts         []PostResult `json:"posts,omitempty"`
 }
 
 // Option configures a Runner.
@@ -52,19 +81,16 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
-// WithReplyRetry overrides the reply retry count and delay between attempts.
-func WithReplyRetry(attempts int, delay time.Duration) Option {
+// WithNowFunc overrides the current time function (for tests).
+func WithNowFunc(fn func() time.Time) Option {
 	return func(r *Runner) {
-		if attempts > 0 {
-			r.replyAttempts = attempts
-		}
-		if delay >= 0 {
-			r.replyDelay = delay
+		if fn != nil {
+			r.now = fn
 		}
 	}
 }
 
-// WithSleepFunc overrides the sleep implementation used between reply attempts.
+// WithSleepFunc overrides the sleep function used for delays and retries (for tests).
 func WithSleepFunc(fn func(context.Context, time.Duration) error) Option {
 	return func(r *Runner) {
 		if fn != nil {
@@ -73,25 +99,35 @@ func WithSleepFunc(fn func(context.Context, time.Duration) error) Option {
 	}
 }
 
-// Runner orchestrates fetching news from Gemini and publishing it to Threads.
+// Runner orchestrates reading an edition from Firestore and publishing items to Threads.
 type Runner struct {
-	fetcher       NewsFetcher
-	publisher     Publisher
-	logger        *slog.Logger
-	replyAttempts int
-	replyDelay    time.Duration
-	sleep         func(context.Context, time.Duration) error
+	editions           EditionReader
+	threads            ThreadsClient
+	logger             *slog.Logger
+	now                func() time.Time
+	sleep              func(context.Context, time.Duration) error
+	maxAttempts        int
+	initialStatusDelay time.Duration
+	statusPollInterval time.Duration
+	statusPollTimeout  time.Duration
+	betweenPostsDelay  time.Duration
+	retryDelay         time.Duration
 }
 
-// NewRunner constructs a new Runner with default retry and logging settings.
-func NewRunner(fetcher NewsFetcher, publisher Publisher, opts ...Option) *Runner {
+// NewRunner constructs a new Runner with default timing and logging settings.
+func NewRunner(editions EditionReader, threadsClient ThreadsClient, opts ...Option) *Runner {
 	r := &Runner{
-		fetcher:       fetcher,
-		publisher:     publisher,
-		logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
-		replyAttempts: defaultReplyAttempts,
-		replyDelay:    defaultReplyDelay,
-		sleep:         sleepWithContext,
+		editions:           editions,
+		threads:            threadsClient,
+		logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		now:                time.Now,
+		sleep:              sleepWithContext,
+		maxAttempts:        defaultMaxAttempts,
+		initialStatusDelay: defaultInitialStatusDelay,
+		statusPollInterval: defaultStatusPollInterval,
+		statusPollTimeout:  defaultStatusPollTimeout,
+		betweenPostsDelay:  defaultBetweenPostsDelay,
+		retryDelay:         defaultRetryDelay,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -101,114 +137,393 @@ func NewRunner(fetcher NewsFetcher, publisher Publisher, opts ...Option) *Runner
 	return r
 }
 
-// Run executes the end-to-end news fetch and Threads publish workflow.
+type candidate struct {
+	item firestore.Item
+	text string
+	link string
+}
+
+// Run executes the end-to-end Firestore read, filtering, deduplication, and Threads publish workflow.
 func (r *Runner) Run(ctx context.Context, cfg config.Config) (*Output, error) {
-	if r.fetcher == nil {
-		return nil, errors.New("news fetcher is not configured")
+	if r.editions == nil {
+		return nil, errors.New("edition reader is not configured")
+	}
+
+	loc, err := time.LoadLocation(cfg.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("load timezone %q: %w", cfg.Timezone, err)
+	}
+
+	now := r.now()
+	editionID := strings.TrimSpace(cfg.EditionID)
+	if editionID == "" {
+		editionID = firestore.EditionID(now, loc)
 	}
 
 	r.logger.Info("starting Ireland news Threads job",
-		"model", cfg.GeminiModel,
-		"language", cfg.PostLanguage,
+		"edition_id", editionID,
+		"timezone", cfg.Timezone,
+		"news_count", cfg.NewsCount,
 		"dry_run", cfg.DryRun,
 	)
 
-	news, err := r.fetcher.FetchIrelandNewsHeadlines(ctx, cfg.PostLanguage, cfg.NewsCount)
+	ed, err := r.editions.GetEdition(ctx, editionID)
 	if err != nil {
-		return nil, fmt.Errorf("fetch news from gemini: %w", err)
+		return nil, fmt.Errorf("read edition %s: %w", editionID, err)
 	}
-
-	replyTexts := threads.BuildSourceReplies(toSourceLinks(news.Sources), cfg.PostLanguage)
 
 	out := &Output{
-		DryRun:     cfg.DryRun,
-		TopicTag:   cfg.ThreadsTopicTag,
-		PostText:   news.PostText,
-		ReplyTexts: replyTexts,
-		Sources:    news.Sources,
+		EditionID: editionID,
+		DryRun:    cfg.DryRun,
+		TopicTag:  cfg.ThreadsTopicTag,
+		ItemsRead: len(ed.Items),
 	}
 
-	if cfg.DryRun {
-		r.logger.Info("dry run completed; skipped publishing to Threads")
+	if strings.EqualFold(strings.TrimSpace(ed.Status), "empty") || len(ed.Items) == 0 {
+		r.logSummary(out)
 		return out, nil
 	}
 
-	if r.publisher == nil {
-		return nil, errors.New("threads publisher is not configured")
-	}
+	candidates, expired := selectCandidates(ed.Items, now, cfg.NewsCount)
+	out.Expired = expired
 
-	pubRes, err := r.publisher.PublishTextPost(ctx, news.PostText, cfg.ThreadsTopicTag)
-	if err != nil {
-		return nil, fmt.Errorf("publish to threads: %w", err)
-	}
-	out.Threads = pubRes
-	r.logger.Info("published Ireland news to Threads",
-		"post_id", pubRes.PostID,
-		"container_id", pubRes.ContainerID,
-	)
-
-	parentID := pubRes.PostID
-	for i, replyText := range replyTexts {
-		repRes, err := r.publishReplyWithRetry(ctx, i, parentID, replyText)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return out, fmt.Errorf("context cancelled while publishing reply %d: %w", i, err)
+	if cfg.DryRun {
+		for _, c := range candidates {
+			mode := LinkModeNone
+			if c.link != "" {
+				mode = LinkModeAttached
 			}
-			// Main post is already published; log and stop posting further replies
-			// without failing the job to avoid duplicate main posts on Cloud Run retries.
-			r.logger.Error("failed to publish reply to threads",
-				"reply_index", i,
-				"parent_id", parentID,
+			pr := PostResult{
+				ItemID:    c.item.ID,
+				Headline:  c.item.Headline,
+				Text:      c.text,
+				CharCount: post.CharCount(c.text),
+				Link:      c.link,
+				LinkMode:  mode,
+			}
+			out.Posts = append(out.Posts, pr)
+			r.logger.Info("dry run post",
+				"item_id", pr.ItemID,
+				"char_count", pr.CharCount,
+				"link", pr.Link,
+				"text", pr.Text,
+			)
+		}
+		r.logSummary(out)
+		return out, nil
+	}
+
+	if len(candidates) == 0 {
+		r.logSummary(out)
+		return out, nil
+	}
+
+	if r.threads == nil {
+		return nil, errors.New("threads client is not configured")
+	}
+
+	slotStart, err := firestore.EditionSlotStart(editionID, loc)
+	if err != nil {
+		return nil, fmt.Errorf("compute slot start for %s: %w", editionID, err)
+	}
+
+	recentPosts, err := r.threads.GetRecentPosts(ctx, recentPostsLimit)
+	if err != nil {
+		return nil, fmt.Errorf("read recent threads posts: %w", err)
+	}
+
+	postedHeadlines := make(map[string]struct{}, len(recentPosts))
+	for _, p := range recentPosts {
+		if !p.Timestamp.Before(slotStart) {
+			if first := post.FirstLine(p.Text); first != "" {
+				postedHeadlines[first] = struct{}{}
+			}
+		}
+	}
+
+	toPublish := make([]candidate, 0, len(candidates))
+	for _, c := range candidates {
+		if _, exists := postedHeadlines[post.HeadlineLine(c.item.Headline)]; exists {
+			out.AlreadyPosted++
+			continue
+		}
+		toPublish = append(toPublish, c)
+	}
+
+	var authErr error
+	for i, c := range toPublish {
+		pr, err := r.publishCandidate(ctx, c, cfg.ThreadsTopicTag)
+		out.Posts = append(out.Posts, pr)
+		if err != nil {
+			out.Failed++
+			r.logger.Error("failed to publish item to Threads",
+				"item_id", c.item.ID,
 				"error", err,
 			)
-			break
+			if isAuthError(err) {
+				authErr = err
+				break
+			}
+		} else {
+			out.Published++
+			r.logger.Info("published item to Threads",
+				"item_id", pr.ItemID,
+				"post_id", pr.PostID,
+				"link_mode", pr.LinkMode,
+			)
 		}
-		r.logger.Info("published source links reply to Threads",
-			"reply_index", i,
-			"post_id", repRes.PostID,
-			"parent_id", parentID,
-		)
-		out.Replies = append(out.Replies, *repRes)
-		parentID = repRes.PostID
+
+		if i < len(toPublish)-1 {
+			if sleepErr := r.sleep(ctx, r.betweenPostsDelay); sleepErr != nil {
+				r.logSummary(out)
+				return out, fmt.Errorf("context cancelled between posts: %w", sleepErr)
+			}
+		}
 	}
 
+	r.logSummary(out)
+	if authErr != nil {
+		return out, fmt.Errorf("threads authentication failed: %w", authErr)
+	}
+	if out.Failed > 0 {
+		return out, fmt.Errorf("failed to publish %d of %d items for edition %s", out.Failed, len(toPublish), editionID)
+	}
 	return out, nil
 }
 
-func (r *Runner) publishReplyWithRetry(ctx context.Context, index int, parentID, replyText string) (*threads.PublishResult, error) {
-	var lastErr error
-	for attempt := 1; attempt <= r.replyAttempts; attempt++ {
-		if err := r.sleep(ctx, r.replyDelay); err != nil {
-			return nil, err
+func selectCandidates(items []firestore.Item, now time.Time, limit int) ([]candidate, int) {
+	candidates := make([]candidate, 0, limit)
+	expired := 0
+	for _, item := range items {
+		if !item.ValidUntil.IsZero() && !item.ValidUntil.After(now) {
+			expired++
+			continue
 		}
-
-		res, err := r.publisher.PublishReplyPost(ctx, parentID, replyText)
-		if err == nil {
-			return res, nil
+		text, ok := post.Format(item)
+		if !ok {
+			continue
 		}
-		lastErr = err
-		r.logger.Warn("reply attempt failed; retrying",
-			"reply_index", index,
-			"attempt", attempt,
-			"parent_id", parentID,
-			"error", err,
-		)
+		candidates = append(candidates, candidate{
+			item: item,
+			text: text,
+			link: post.VerifiedURL(item),
+		})
+		if limit > 0 && len(candidates) >= limit {
+			break
+		}
 	}
-	return nil, lastErr
+	return candidates, expired
 }
 
-func toSourceLinks(sources []gemini.Source) []threads.SourceLink {
-	if len(sources) == 0 {
-		return nil
+func (r *Runner) publishCandidate(ctx context.Context, c candidate, topicTag string) (PostResult, error) {
+	pr := PostResult{
+		ItemID:    c.item.ID,
+		Headline:  c.item.Headline,
+		Text:      c.text,
+		CharCount: post.CharCount(c.text),
+		Link:      c.link,
+		LinkMode:  LinkModeNone,
 	}
-	links := make([]threads.SourceLink, 0, len(sources))
-	for _, s := range sources {
-		links = append(links, threads.SourceLink{
-			Title: s.Title,
-			URI:   s.URI,
+
+	containerID, finalText, linkMode, err := r.createContainerWithLinkFallback(ctx, c, topicTag)
+	if err != nil {
+		pr.Error = err.Error()
+		return pr, err
+	}
+	pr.ContainerID = containerID
+	pr.Text = finalText
+	pr.CharCount = post.CharCount(finalText)
+	pr.LinkMode = linkMode
+	if linkMode == LinkModeNone {
+		pr.Link = ""
+	}
+
+	alreadyPublished, err := r.waitContainerFinished(ctx, containerID)
+	if err != nil {
+		pr.Error = err.Error()
+		return pr, err
+	}
+	if alreadyPublished {
+		return pr, nil
+	}
+
+	postID, err := r.publishContainerWithRetry(ctx, containerID)
+	if err != nil {
+		pr.Error = err.Error()
+		return pr, err
+	}
+	pr.PostID = postID
+	return pr, nil
+}
+
+func (r *Runner) createContainerWithLinkFallback(ctx context.Context, c candidate, topicTag string) (string, string, string, error) {
+	if c.link != "" {
+		id, err := r.createContainerWithRetry(ctx, threads.CreateContainerRequest{
+			Text:           c.text,
+			TopicTag:       topicTag,
+			LinkAttachment: c.link,
 		})
+		if err == nil {
+			return id, c.text, LinkModeAttached, nil
+		}
+		if isAuthError(err) || !isBadRequest(err) {
+			return "", c.text, LinkModeAttached, err
+		}
+
+		if textWithURL, ok := post.AppendURL(c.text, c.link); ok {
+			id, err = r.createContainerWithRetry(ctx, threads.CreateContainerRequest{
+				Text:     textWithURL,
+				TopicTag: topicTag,
+			})
+			if err == nil {
+				return id, textWithURL, LinkModeInText, nil
+			}
+			if isAuthError(err) || !isBadRequest(err) {
+				return "", textWithURL, LinkModeInText, err
+			}
+			r.logger.Warn("threads rejected link_attachment and inline URL; publishing without link",
+				"item_id", c.item.ID,
+				"error", err,
+			)
+		} else {
+			r.logger.Warn("threads rejected link_attachment and inline URL exceeds 500 chars; publishing without link",
+				"item_id", c.item.ID,
+				"error", err,
+			)
+		}
 	}
-	return links
+
+	id, err := r.createContainerWithRetry(ctx, threads.CreateContainerRequest{
+		Text:     c.text,
+		TopicTag: topicTag,
+	})
+	if err != nil {
+		return "", c.text, LinkModeNone, err
+	}
+	return id, c.text, LinkModeNone, nil
+}
+
+func (r *Runner) createContainerWithRetry(ctx context.Context, req threads.CreateContainerRequest) (string, error) {
+	var lastErr error
+	for attempt := 1; attempt <= r.maxAttempts; attempt++ {
+		id, err := r.threads.CreateContainer(ctx, req)
+		if err == nil {
+			return id, nil
+		}
+		lastErr = err
+		if isAuthError(err) || !isTransientError(err) || attempt == r.maxAttempts {
+			return "", err
+		}
+		if sleepErr := r.sleep(ctx, r.retryDelay); sleepErr != nil {
+			return "", sleepErr
+		}
+	}
+	return "", lastErr
+}
+
+func (r *Runner) waitContainerFinished(ctx context.Context, containerID string) (bool, error) {
+	if err := r.sleep(ctx, r.initialStatusDelay); err != nil {
+		return false, err
+	}
+
+	var elapsed time.Duration
+	for {
+		st, err := r.threads.GetContainerStatus(ctx, containerID)
+		if err != nil {
+			if isAuthError(err) {
+				return false, err
+			}
+			if elapsed >= r.statusPollTimeout {
+				return false, fmt.Errorf("check container %s status: %w", containerID, err)
+			}
+		} else {
+			switch st.Status {
+			case "FINISHED":
+				return false, nil
+			case "PUBLISHED":
+				return true, nil
+			case "ERROR", "EXPIRED":
+				return false, fmt.Errorf("container %s status %s: %s", containerID, st.Status, st.ErrorMessage)
+			}
+		}
+
+		if elapsed >= r.statusPollTimeout {
+			return false, fmt.Errorf("container %s did not reach FINISHED within %s", containerID, r.statusPollTimeout)
+		}
+		if err := r.sleep(ctx, r.statusPollInterval); err != nil {
+			return false, err
+		}
+		elapsed += r.statusPollInterval
+	}
+}
+
+func (r *Runner) publishContainerWithRetry(ctx context.Context, containerID string) (string, error) {
+	var lastErr error
+	for attempt := 1; attempt <= r.maxAttempts; attempt++ {
+		postID, err := r.threads.PublishContainer(ctx, containerID)
+		if err == nil {
+			return postID, nil
+		}
+		lastErr = err
+		if isAuthError(err) {
+			return "", err
+		}
+
+		st, stErr := r.threads.GetContainerStatus(ctx, containerID)
+		if stErr != nil {
+			if isAuthError(stErr) {
+				return "", stErr
+			}
+			return "", fmt.Errorf("publish failed (%w) and status check failed: %v", err, stErr)
+		}
+		switch st.Status {
+		case "PUBLISHED":
+			return st.ID, nil
+		case "FINISHED":
+			if attempt == r.maxAttempts {
+				return "", lastErr
+			}
+			if sleepErr := r.sleep(ctx, r.retryDelay); sleepErr != nil {
+				return "", sleepErr
+			}
+		default:
+			return "", fmt.Errorf("publish failed (%w); container status is %s", err, st.Status)
+		}
+	}
+	return "", lastErr
+}
+
+func (r *Runner) logSummary(out *Output) {
+	r.logger.Info("finished Threads news run",
+		"edition_id", out.EditionID,
+		"items_read", out.ItemsRead,
+		"expired", out.Expired,
+		"already_posted", out.AlreadyPosted,
+		"published", out.Published,
+		"failed", out.Failed,
+	)
+}
+
+func isAuthError(err error) bool {
+	var apiErr *threads.APIError
+	return errors.As(err, &apiErr) && apiErr.IsAuthError()
+}
+
+func isBadRequest(err error) bool {
+	var apiErr *threads.APIError
+	return errors.As(err, &apiErr) && apiErr.IsBadRequest()
+}
+
+func isTransientError(err error) bool {
+	var apiErr *threads.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.IsRetryable()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

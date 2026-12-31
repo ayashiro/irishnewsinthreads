@@ -8,14 +8,15 @@ import (
 	"log/slog"
 	"os"
 	"time"
+	_ "time/tzdata"
 
 	"threads-news/internal/config"
-	"threads-news/internal/gemini"
+	"threads-news/internal/firestore"
 	"threads-news/internal/job"
 	"threads-news/internal/threads"
 )
 
-const jobTimeout = 4 * time.Minute
+const jobTimeout = 9 * time.Minute
 
 func main() {
 	if err := execute(os.Stdout); err != nil {
@@ -35,9 +36,12 @@ func execute(stdout io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), jobTimeout)
 	defer cancel()
 
-	geminiClient := gemini.NewClient(cfg.GeminiAPIKey, cfg.GeminiModel, cfg.PromptsDir)
-	threadsClient := threads.NewClient(cfg.ThreadsUserID, cfg.ThreadsAccessToken)
-	runner := job.NewRunner(geminiClient, threadsClient, job.WithLogger(logger))
+	firestoreClient := firestore.NewClient(cfg.GCPProjectID, cfg.FirestoreDatabaseID)
+	var threadsClient job.ThreadsClient
+	if !cfg.DryRun {
+		threadsClient = threads.NewClient(cfg.ThreadsUserID, cfg.ThreadsAccessToken)
+	}
+	runner := job.NewRunner(firestoreClient, threadsClient, job.WithLogger(logger))
 
 	out, err := runner.Run(ctx, cfg)
 	if err != nil {

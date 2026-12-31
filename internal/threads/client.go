@@ -8,16 +8,19 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	defaultGraphBaseURL = "https://graph.threads.net"
-	defaultHTTPTimeout  = 30 * time.Second
-	defaultPublishWait  = 3 * time.Second
-	maxResponseBytes    = 4 << 20 // 4 MiB
-	maxTopicTagRunes    = 50
+	defaultGraphBaseURL    = "https://graph.threads.net"
+	defaultHTTPTimeout     = 30 * time.Second
+	defaultRecentPostLimit = 50
+	maxResponseBytes       = 4 << 20 // 4 MiB
+	maxTopicTagRunes       = 50
+	oauthErrorCodeInvalid  = 190
+	threadsTimestampLayout = "2006-01-02T15:04:05-0700"
 )
 
 var topicTagReplacer = strings.NewReplacer(".", "", "&", "")
@@ -43,21 +46,11 @@ func WithHTTPClient(hc *http.Client) Option {
 	}
 }
 
-// WithPublishWait overrides the delay between container creation and publishing.
-func WithPublishWait(d time.Duration) Option {
-	return func(c *Client) {
-		if d >= 0 {
-			c.publishWait = d
-		}
-	}
-}
-
 // Client interacts with the official Meta Threads Graph API.
 type Client struct {
 	userID      string
 	accessToken string
 	baseURL     string
-	publishWait time.Duration
 	httpClient  *http.Client
 }
 
@@ -67,7 +60,6 @@ func NewClient(userID, accessToken string, opts ...Option) *Client {
 		userID:      userID,
 		accessToken: accessToken,
 		baseURL:     defaultGraphBaseURL,
-		publishWait: defaultPublishWait,
 		httpClient: &http.Client{
 			Timeout: defaultHTTPTimeout,
 		},
@@ -80,10 +72,25 @@ func NewClient(userID, accessToken string, opts ...Option) *Client {
 	return c
 }
 
-// PublishResult holds IDs returned by the 2-step Threads publish workflow.
-type PublishResult struct {
-	ContainerID string `json:"container_id"`
-	PostID      string `json:"post_id"`
+// CreateContainerRequest holds fields for creating a top-level TEXT container.
+type CreateContainerRequest struct {
+	Text           string
+	TopicTag       string
+	LinkAttachment string
+}
+
+// ContainerStatus represents the processing status of a Threads media container.
+type ContainerStatus struct {
+	ID           string `json:"id"`
+	Status       string `json:"status"`
+	ErrorMessage string `json:"error_message"`
+}
+
+// Post represents a published Threads post returned by the user threads endpoint.
+type Post struct {
+	ID        string
+	Text      string
+	Timestamp time.Time
 }
 
 // Profile represents basic Threads user info from /me.
@@ -97,6 +104,44 @@ type TokenRefreshResult struct {
 	AccessToken string `json:"access_token"`
 	TokenType   string `json:"token_type"`
 	ExpiresIn   int64  `json:"expires_in"`
+}
+
+// APIError is a typed error returned when the Threads Graph API responds with an error status.
+type APIError struct {
+	StatusCode int
+	Code       int
+	Subcode    int
+	Type       string
+	Message    string
+	UserMsg    string
+}
+
+// Error implements the error interface.
+func (e *APIError) Error() string {
+	if e.Code != 0 || e.Type != "" {
+		detail := e.Message
+		if e.UserMsg != "" {
+			detail += " / " + e.UserMsg
+		}
+		return fmt.Sprintf("threads api error (http %d, %d/%d %s): %s",
+			e.StatusCode, e.Code, e.Subcode, e.Type, detail)
+	}
+	return fmt.Sprintf("threads api returned status %d: %s", e.StatusCode, e.Message)
+}
+
+// IsAuthError reports whether the error indicates an OAuth authentication failure (code 190 or HTTP 401).
+func (e *APIError) IsAuthError() bool {
+	return e.Code == oauthErrorCodeInvalid || e.StatusCode == http.StatusUnauthorized
+}
+
+// IsRetryable reports whether the error is a transient rate-limit or server error (429 or 5xx).
+func (e *APIError) IsRetryable() bool {
+	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= http.StatusInternalServerError
+}
+
+// IsBadRequest reports whether the error is an HTTP 400 error that is not an authentication error.
+func (e *APIError) IsBadRequest() bool {
+	return e.StatusCode == http.StatusBadRequest && !e.IsAuthError()
 }
 
 type apiErrorResponse struct {
@@ -114,63 +159,27 @@ type idResponse struct {
 	ID string `json:"id"`
 }
 
-// PublishTextPost performs the 2-step Meta Threads API publishing flow:
-// 1. Create a TEXT media container (POST /v1.0/{user_id}/threads) with optional topic_tag
-// 2. Wait briefly, then publish it (POST /v1.0/{user_id}/threads_publish)
-func (c *Client) PublishTextPost(ctx context.Context, text, topicTag string) (*PublishResult, error) {
-	return c.publishText(ctx, text, "", topicTag)
-}
-
-// PublishReplyPost publishes a TEXT reply attached to replyToID.
-func (c *Client) PublishReplyPost(ctx context.Context, replyToID, text string) (*PublishResult, error) {
-	if strings.TrimSpace(replyToID) == "" {
-		return nil, errors.New("reply_to_id cannot be empty")
-	}
-	return c.publishText(ctx, text, replyToID, "")
-}
-
-func (c *Client) publishText(ctx context.Context, text, replyToID, topicTag string) (*PublishResult, error) {
+// CreateContainer creates a top-level TEXT container via POST /v1.0/{user_id}/threads.
+func (c *Client) CreateContainer(ctx context.Context, req CreateContainerRequest) (string, error) {
 	if c.userID == "" {
-		return nil, errors.New("THREADS_USER_ID is not set")
+		return "", errors.New("THREADS_USER_ID is not set")
 	}
 	if c.accessToken == "" {
-		return nil, errors.New("THREADS_ACCESS_TOKEN is not set")
+		return "", errors.New("THREADS_ACCESS_TOKEN is not set")
 	}
-	if strings.TrimSpace(text) == "" {
-		return nil, errors.New("post text cannot be empty")
-	}
-
-	containerID, err := c.createTextContainer(ctx, text, replyToID, topicTag)
-	if err != nil {
-		return nil, err
+	if strings.TrimSpace(req.Text) == "" {
+		return "", errors.New("post text cannot be empty")
 	}
 
-	// Meta recommends waiting a few seconds after container creation before publishing.
-	if err := waitContext(ctx, c.publishWait); err != nil {
-		return nil, err
-	}
-
-	postID, err := c.publishContainer(ctx, containerID)
-	if err != nil {
-		return nil, err
-	}
-
-	return &PublishResult{
-		ContainerID: containerID,
-		PostID:      postID,
-	}, nil
-}
-
-func (c *Client) createTextContainer(ctx context.Context, text, replyToID, topicTag string) (string, error) {
 	endpoint := fmt.Sprintf("%s/v1.0/%s/threads", c.baseURL, url.PathEscape(c.userID))
 	form := url.Values{}
 	form.Set("media_type", "TEXT")
-	form.Set("text", text)
-	if strings.TrimSpace(replyToID) != "" {
-		form.Set("reply_to_id", replyToID)
-	}
-	if tag := sanitizeTopicTag(topicTag); tag != "" {
+	form.Set("text", req.Text)
+	if tag := sanitizeTopicTag(req.TopicTag); tag != "" {
 		form.Set("topic_tag", tag)
+	}
+	if link := strings.TrimSpace(req.LinkAttachment); link != "" {
+		form.Set("link_attachment", link)
 	}
 	form.Set("access_token", c.accessToken)
 
@@ -181,7 +190,44 @@ func (c *Client) createTextContainer(ctx context.Context, text, replyToID, topic
 	return decodeIDResponse(body, "container")
 }
 
-func (c *Client) publishContainer(ctx context.Context, creationID string) (string, error) {
+// GetContainerStatus reads container status via GET /v1.0/{container_id}?fields=status,error_message.
+func (c *Client) GetContainerStatus(ctx context.Context, containerID string) (*ContainerStatus, error) {
+	if c.accessToken == "" {
+		return nil, errors.New("THREADS_ACCESS_TOKEN is not set")
+	}
+	if strings.TrimSpace(containerID) == "" {
+		return nil, errors.New("container_id cannot be empty")
+	}
+
+	params := url.Values{}
+	params.Set("fields", "status,error_message")
+	params.Set("access_token", c.accessToken)
+	endpoint := fmt.Sprintf("%s/v1.0/%s?%s", c.baseURL, url.PathEscape(containerID), params.Encode())
+
+	body, err := c.doGet(ctx, endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("get threads container status: %w", err)
+	}
+
+	var status ContainerStatus
+	if err := json.Unmarshal(body, &status); err != nil {
+		return nil, fmt.Errorf("decode container status response: %w", err)
+	}
+	return &status, nil
+}
+
+// PublishContainer publishes a finished container via POST /v1.0/{user_id}/threads_publish.
+func (c *Client) PublishContainer(ctx context.Context, creationID string) (string, error) {
+	if c.userID == "" {
+		return "", errors.New("THREADS_USER_ID is not set")
+	}
+	if c.accessToken == "" {
+		return "", errors.New("THREADS_ACCESS_TOKEN is not set")
+	}
+	if strings.TrimSpace(creationID) == "" {
+		return "", errors.New("creation_id cannot be empty")
+	}
+
 	endpoint := fmt.Sprintf("%s/v1.0/%s/threads_publish", c.baseURL, url.PathEscape(c.userID))
 	form := url.Values{}
 	form.Set("creation_id", creationID)
@@ -194,15 +240,53 @@ func (c *Client) publishContainer(ctx context.Context, creationID string) (strin
 	return decodeIDResponse(body, "post")
 }
 
-func decodeIDResponse(body []byte, kind string) (string, error) {
-	var res idResponse
-	if err := json.Unmarshal(body, &res); err != nil {
-		return "", fmt.Errorf("decode %s response: %w", kind, err)
+// GetRecentPosts fetches recent posts via GET /v1.0/{user_id}/threads?fields=id,text,timestamp&limit=N.
+func (c *Client) GetRecentPosts(ctx context.Context, limit int) ([]Post, error) {
+	if c.userID == "" {
+		return nil, errors.New("THREADS_USER_ID is not set")
 	}
-	if res.ID == "" {
-		return "", fmt.Errorf("missing %s id in response: %s", kind, string(body))
+	if c.accessToken == "" {
+		return nil, errors.New("THREADS_ACCESS_TOKEN is not set")
 	}
-	return res.ID, nil
+	if limit <= 0 {
+		limit = defaultRecentPostLimit
+	}
+
+	params := url.Values{}
+	params.Set("fields", "id,text,timestamp")
+	params.Set("limit", strconv.Itoa(limit))
+	params.Set("access_token", c.accessToken)
+	endpoint := fmt.Sprintf("%s/v1.0/%s/threads?%s", c.baseURL, url.PathEscape(c.userID), params.Encode())
+
+	body, err := c.doGet(ctx, endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("get recent threads posts: %w", err)
+	}
+
+	var resp struct {
+		Data []struct {
+			ID        string `json:"id"`
+			Text      string `json:"text"`
+			Timestamp string `json:"timestamp"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode recent posts response: %w", err)
+	}
+
+	posts := make([]Post, 0, len(resp.Data))
+	for _, raw := range resp.Data {
+		ts, err := parseThreadsTimestamp(raw.Timestamp)
+		if err != nil {
+			return nil, fmt.Errorf("parse timestamp %q for post %s: %w", raw.Timestamp, raw.ID, err)
+		}
+		posts = append(posts, Post{
+			ID:        raw.ID,
+			Text:      raw.Text,
+			Timestamp: ts,
+		})
+	}
+	return posts, nil
 }
 
 // GetMe fetches the authenticated Threads user's ID and username.
@@ -252,10 +336,32 @@ func (c *Client) RefreshLongLivedToken(ctx context.Context) (*TokenRefreshResult
 	return &result, nil
 }
 
+func decodeIDResponse(body []byte, kind string) (string, error) {
+	var res idResponse
+	if err := json.Unmarshal(body, &res); err != nil {
+		return "", fmt.Errorf("decode %s response: %w", kind, err)
+	}
+	if res.ID == "" {
+		return "", fmt.Errorf("missing %s id in response: %s", kind, string(body))
+	}
+	return res.ID, nil
+}
+
+func parseThreadsTimestamp(raw string) (time.Time, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, errors.New("empty timestamp")
+	}
+	if ts, err := time.Parse(threadsTimestampLayout, trimmed); err == nil {
+		return ts, nil
+	}
+	return time.Parse(time.RFC3339, trimmed)
+}
+
 func (c *Client) doFormPost(ctx context.Context, endpoint string, form url.Values) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, err
+		return nil, c.redactError(err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	return c.execute(req)
@@ -264,7 +370,7 @@ func (c *Client) doFormPost(ctx context.Context, endpoint string, form url.Value
 func (c *Client) doGet(ctx context.Context, endpoint string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, c.redactError(err)
 	}
 	return c.execute(req)
 }
@@ -272,51 +378,74 @@ func (c *Client) doGet(ctx context.Context, endpoint string) ([]byte, error) {
 func (c *Client) execute(req *http.Request) ([]byte, error) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, c.redactError(err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return nil, err
+		return nil, c.redactError(err)
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, parseAPIError(resp.StatusCode, body)
+		return nil, c.parseAPIError(resp.StatusCode, body)
 	}
 	return body, nil
 }
 
-func parseAPIError(statusCode int, body []byte) error {
+func (c *Client) parseAPIError(statusCode int, body []byte) error {
 	var apiErr apiErrorResponse
 	if json.Unmarshal(body, &apiErr) == nil && apiErr.Error != nil {
-		detail := apiErr.Error.Message
-		if apiErr.Error.UserMsg != "" {
-			detail += " / " + apiErr.Error.UserMsg
+		return &APIError{
+			StatusCode: statusCode,
+			Code:       apiErr.Error.Code,
+			Subcode:    apiErr.Error.ErrorSubcode,
+			Type:       apiErr.Error.Type,
+			Message:    c.redactString(apiErr.Error.Message),
+			UserMsg:    c.redactString(apiErr.Error.UserMsg),
 		}
-		return fmt.Errorf(
-			"threads api error (%d/%d %s): %s",
-			apiErr.Error.Code,
-			apiErr.Error.ErrorSubcode,
-			apiErr.Error.Type,
-			detail,
-		)
 	}
-	return fmt.Errorf("threads api returned status %d: %s", statusCode, string(body))
+	return &APIError{
+		StatusCode: statusCode,
+		Message:    c.redactString(string(body)),
+	}
 }
 
-func waitContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
+// redactError strips the access token from *url.Error URLs while preserving the
+// underlying error for errors.Is / errors.As checks (e.g. context.DeadlineExceeded).
+func (c *Client) redactError(err error) error {
+	if err == nil {
 		return nil
 	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return &url.Error{
+			Op:  urlErr.Op,
+			URL: c.redactURL(urlErr.URL),
+			Err: urlErr.Err,
+		}
+	}
+	return err
+}
+
+func (c *Client) redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return c.redactString(raw)
+	}
+	q := u.Query()
+	if q.Has("access_token") {
+		q.Set("access_token", "REDACTED")
+		u.RawQuery = q.Encode()
+	}
+	return c.redactString(u.String())
+}
+
+func (c *Client) redactString(s string) string {
+	if c.accessToken == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, c.accessToken, "[REDACTED]")
 }
 
 // sanitizeTopicTag enforces Meta Threads topic_tag rules (no #, ., &; max 50 chars).
